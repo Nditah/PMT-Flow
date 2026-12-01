@@ -1,0 +1,272 @@
+services:
+
+  # ─────────────────────────────────────────────────────────────
+  # Data & Messaging
+  # ─────────────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:18.6
+    container_name: pmt-postgres
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pmt-network
+
+  pgadmin:
+    image: dpage/pgadmin4:9.12
+    container_name: pmt-pgadmin
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGADMIN_DEFAULT_EMAIL: demo@pmtflow.dev
+      PGADMIN_DEFAULT_PASSWORD: demo
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_SERVER_JSON_FILE: /pgadmin4/servers.json
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    entrypoint: ["/bin/sh", "/pgadmin-entrypoint.sh"]
+    ports:
+      - "5050:80"
+    volumes:
+      - ./pgadmin/servers.json:/pgadmin4/servers.json:ro
+      - ./pgadmin/entrypoint.sh:/pgadmin-entrypoint.sh:ro
+    networks:
+      - pmt-network
+
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: pmt-kafka
+    restart: unless-stopped
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://:9092,PLAINTEXT_INTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9092 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - pmt-network
+
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    container_name: pmt-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8085:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: pmt-flow
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    networks:
+      - pmt-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Camunda 8.9 (Unified Orchestration Cluster)
+  # ─────────────────────────────────────────────────────────────
+
+  camunda:
+    image: camunda/camunda:8.9.30
+    container_name: pmt-camunda
+    restart: unless-stopped
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    ports:
+      - "26500:26500"   # Zeebe gRPC (Spring Boot starter)
+      - "8088:8080"     # Operate / Tasklist web UI
+    environment:
+      # ── Secondary storage ──
+      CAMUNDA_DATA_SECONDARY_STORAGE_TYPE: elasticsearch
+      CAMUNDA_DATA_SECONDARY_STORAGE_ELASTICSEARCH_URL: http://elasticsearch:9200
+
+      # ── Zeebe gateway networking ──
+      ZEEBE_GATEWAY_NETWORK_HOST: 0.0.0.0
+      ZEEBE_GATEWAY_NETWORK_PORT: 26500
+
+      # ── Operate configuration ──
+      CAMUNDA_OPERATE_ELASTICSEARCH_URL: http://elasticsearch:9200
+      CAMUNDA_OPERATE_ZEEBE_GATEWAYADDRESS: camunda:26500
+
+      # Lets PUT /v2/clock move the engine clock, so the 2h gate-out timer
+      # can be demonstrated without waiting. Local demo only.
+      CAMUNDA_SYSTEM_CLOCKCONTROLLED: "true"
+
+      # ── Local demo: API open, Operate login is demo / demo ──
+      CAMUNDA_SECURITY_AUTHENTICATION_UNPROTECTEDAPI: "true"
+      CAMUNDA_SECURITY_AUTHORIZATIONS_ENABLED: "false"
+      CAMUNDA_SECURITY_INITIALIZATION_USERS_0_USERNAME: demo
+      CAMUNDA_SECURITY_INITIALIZATION_USERS_0_PASSWORD: demo
+      CAMUNDA_SECURITY_INITIALIZATION_USERS_0_NAME: Demo
+      CAMUNDA_SECURITY_INITIALIZATION_USERS_0_EMAIL: demo@example.com
+      CAMUNDA_SECURITY_INITIALIZATION_DEFAULTROLES_ADMIN_USERS_0: demo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v2/topology || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    networks:
+      - pmt-network
+
+  # ─────────────────────────────────────────────────────────────
+  # Observability & Search
+  # ─────────────────────────────────────────────────────────────
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.1
+    container_name: pmt-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ports:
+      - "9200:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - pmt-network
+
+  prometheus:
+    image: prom/prometheus:v3.15.1
+    container_name: pmt-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    networks:
+      - pmt-network
+
+  grafana:
+    image: grafana/grafana:13.2.3
+    container_name: pmt-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+      - tempo
+    networks:
+      - pmt-network
+
+  tempo:
+    image: grafana/tempo:3.0.0
+    container_name: pmt-tempo
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports:
+      - "3200:3200"
+    volumes:
+      - tempo_data:/var/tempo
+      - ./tempo.yaml:/etc/tempo.yaml:ro
+    networks:
+      - pmt-network
+
+  otel-collector:
+    image: ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.165.0
+    container_name: pmt-otel
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./otel-config.yaml:/etc/otel/config.yaml
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+    depends_on:
+      - tempo
+      - prometheus
+    networks:
+      - pmt-network
+
+
+  pmt-flow-app:
+    build: .
+    container_name: pmt-flow-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      camunda:
+        condition: service_started # Camunda healthcheck takes a while, started is enough
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      # ── Spring Datasource ──
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      
+      # ── Kafka ──
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      
+      # ── Camunda 8 (Internal Docker DNS) ──
+      CAMUNDA_CLIENT_GRPC_ADDRESS: http://camunda:26500
+      CAMUNDA_CLIENT_REST_ADDRESS: http://camunda:8080
+      
+      # ── OpenTelemetry ──
+      MANAGEMENT_OPENTELEMETRY_OTLP_ENDPOINT: http://otel-collector:4318
+    networks:
+      - pmt-network
+
+      
+# ─────────────────────────────────────────────────────────────
+# Volumes & Network
+# ─────────────────────────────────────────────────────────────
+
+volumes:
+  postgres_data:
+  kafka_data:
+  elasticsearch_data:
+  grafana_data:
+  tempo_data:
+
+networks:
+  pmt-network:
+    driver: bridge

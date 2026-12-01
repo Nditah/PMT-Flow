@@ -1,0 +1,275 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:modeler="http://camunda.org/schema/modeler/1.0" id="Definitions_order_to_authorize" targetNamespace="http://pmtflow.com/bpmn" exporter="Camunda Web Modeler" exporterVersion="5c6bc82" modeler:executionPlatform="Camunda Cloud" modeler:executionPlatformVersion="8.6.0">
+  <bpmn:message id="Message_GateOut" name="depot-gate-out">
+    <bpmn:extensionElements>
+      <zeebe:subscription correlationKey="=orderReference" />
+    </bpmn:extensionElements>
+  </bpmn:message>
+  <bpmn:error id="Error_InsufficientFunds" name="INSUFFICIENT_FUNDS" errorCode="INSUFFICIENT_FUNDS" />
+  <bpmn:error id="Error_StockUnavailable" name="STOCK_UNAVAILABLE" errorCode="STOCK_UNAVAILABLE" />
+  <bpmn:process id="order-to-authorize" name="Order to Authorize" isExecutable="true">
+    <bpmn:startEvent id="Start_OrderReceived" name="Order Received">
+      <bpmn:outgoing>Flow_Start_Hold</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="Hold_Prepaid_Balance" name="Hold Prepaid Balance">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="hold-prepaid-balance" retries="3" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_Start_Hold</bpmn:incoming>
+      <bpmn:outgoing>Flow_Hold_Reserve</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="Compensate_Hold" name="Compensate Hold" attachedToRef="Hold_Prepaid_Balance">
+      <bpmn:compensateEventDefinition id="CompensateDef_Hold" />
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="Release_Funds" name="Release Funds" isForCompensation="true">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="release-funds" retries="5" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="Error_Hold_InsufficientFunds" name="Insufficient Funds" attachedToRef="Hold_Prepaid_Balance">
+      <bpmn:outgoing>Flow_Hold_Rejected</bpmn:outgoing>
+      <bpmn:errorEventDefinition errorRef="Error_InsufficientFunds" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="End_Rejected_InsufficientFunds" name="Rejected: Insufficient Funds">
+      <bpmn:incoming>Flow_Hold_Rejected</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="Reserve_Depot_Stock" name="Reserve Depot Stock">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="reserve-stock" retries="3" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_Hold_Reserve</bpmn:incoming>
+      <bpmn:outgoing>Flow_Reserve_Dispatch</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="Compensate_Stock" name="Compensate Stock" attachedToRef="Reserve_Depot_Stock">
+      <bpmn:compensateEventDefinition id="CompensateDef_Stock" />
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="Release_Stock" name="Release Stock" isForCompensation="true">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="release-stock" retries="5" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="Error_Stock_Unavailable" name="Stock Unavailable" attachedToRef="Reserve_Depot_Stock">
+      <bpmn:outgoing>Flow_Stock_Compensate</bpmn:outgoing>
+      <bpmn:errorEventDefinition errorRef="Error_StockUnavailable" />
+    </bpmn:boundaryEvent>
+    <bpmn:intermediateThrowEvent id="Throw_CompensateStockUnavailable" name="Compensate Held Funds">
+      <bpmn:incoming>Flow_Stock_Compensate</bpmn:incoming>
+      <bpmn:outgoing>Flow_CompStock_Rejected</bpmn:outgoing>
+      <bpmn:compensateEventDefinition id="CompensateDef_StockUnavailable" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End_Rejected_OutOfStock" name="Rejected: Out of Stock">
+      <bpmn:incoming>Flow_CompStock_Rejected</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="Assign_Haulage_Waybill" name="Assign Haulage &#38; Generate Waybill">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="assign-haulage-waybill" retries="3" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_Reserve_Dispatch</bpmn:incoming>
+      <bpmn:outgoing>Flow_Dispatch_Gateway</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:eventBasedGateway id="Gateway_WaitGateOut" name="Await Gate-Out or Timeout">
+      <bpmn:incoming>Flow_Dispatch_Gateway</bpmn:incoming>
+      <bpmn:outgoing>Flow_Gateway_Message</bpmn:outgoing>
+      <bpmn:outgoing>Flow_Gateway_Timer</bpmn:outgoing>
+    </bpmn:eventBasedGateway>
+    <bpmn:intermediateCatchEvent id="Wait_GateOut" name="Depot Gate-Out Confirmed">
+      <bpmn:extensionElements>
+        <zeebe:subscription correlationKey="=orderReference" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_Gateway_Message</bpmn:incoming>
+      <bpmn:outgoing>Flow_Wait_Capture</bpmn:outgoing>
+      <bpmn:messageEventDefinition messageRef="Message_GateOut" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="Timer_GateOut" name="2h Gate-Out Timeout">
+      <bpmn:incoming>Flow_Gateway_Timer</bpmn:incoming>
+      <bpmn:outgoing>Flow_Timer_CompensateAll</bpmn:outgoing>
+      <bpmn:timerEventDefinition>
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">PT2H</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateThrowEvent id="Throw_CompensateTimeout" name="Compensate Stock &#38; Funds">
+      <bpmn:incoming>Flow_Timer_CompensateAll</bpmn:incoming>
+      <bpmn:outgoing>Flow_CompTimeout_End</bpmn:outgoing>
+      <bpmn:compensateEventDefinition id="CompensateDef_Timeout" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:endEvent id="End_TimedOut" name="Timed Out: Reservations Released">
+      <bpmn:incoming>Flow_CompTimeout_End</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:serviceTask id="Capture_Funds" name="Finalize Ledger Debit &#38; Outbox">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="capture-funds" retries="3" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_Wait_Capture</bpmn:incoming>
+      <bpmn:outgoing>Flow_Capture_End</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="End_Dispatched" name="Dispatched &#38; Settled">
+      <bpmn:incoming>Flow_Capture_End</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="Flow_Start_Hold" sourceRef="Start_OrderReceived" targetRef="Hold_Prepaid_Balance" />
+    <bpmn:sequenceFlow id="Flow_Hold_Reserve" sourceRef="Hold_Prepaid_Balance" targetRef="Reserve_Depot_Stock" />
+    <bpmn:sequenceFlow id="Flow_Reserve_Dispatch" sourceRef="Reserve_Depot_Stock" targetRef="Assign_Haulage_Waybill" />
+    <bpmn:sequenceFlow id="Flow_Dispatch_Gateway" sourceRef="Assign_Haulage_Waybill" targetRef="Gateway_WaitGateOut" />
+    <bpmn:sequenceFlow id="Flow_Gateway_Message" sourceRef="Gateway_WaitGateOut" targetRef="Wait_GateOut" />
+    <bpmn:sequenceFlow id="Flow_Gateway_Timer" sourceRef="Gateway_WaitGateOut" targetRef="Timer_GateOut" />
+    <bpmn:sequenceFlow id="Flow_Wait_Capture" sourceRef="Wait_GateOut" targetRef="Capture_Funds" />
+    <bpmn:sequenceFlow id="Flow_Capture_End" sourceRef="Capture_Funds" targetRef="End_Dispatched" />
+    <bpmn:sequenceFlow id="Flow_Hold_Rejected" sourceRef="Error_Hold_InsufficientFunds" targetRef="End_Rejected_InsufficientFunds" />
+    <bpmn:sequenceFlow id="Flow_Stock_Compensate" sourceRef="Error_Stock_Unavailable" targetRef="Throw_CompensateStockUnavailable" />
+    <bpmn:sequenceFlow id="Flow_CompStock_Rejected" sourceRef="Throw_CompensateStockUnavailable" targetRef="End_Rejected_OutOfStock" />
+    <bpmn:sequenceFlow id="Flow_Timer_CompensateAll" sourceRef="Timer_GateOut" targetRef="Throw_CompensateTimeout" />
+    <bpmn:sequenceFlow id="Flow_CompTimeout_End" sourceRef="Throw_CompensateTimeout" targetRef="End_TimedOut" />
+    <bpmn:association id="Assoc_Hold_Compensation" associationDirection="One" sourceRef="Compensate_Hold" targetRef="Release_Funds" />
+    <bpmn:association id="Assoc_Stock_Compensation" associationDirection="One" sourceRef="Compensate_Stock" targetRef="Release_Stock" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="order-to-authorize">
+      <bpmndi:BPMNShape id="Start_OrderReceived_di" bpmnElement="Start_OrderReceived">
+        <dc:Bounds x="152" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Hold_Prepaid_Balance_di" bpmnElement="Hold_Prepaid_Balance">
+        <dc:Bounds x="240" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Release_Funds_di" bpmnElement="Release_Funds">
+        <dc:Bounds x="200" y="220" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Rejected_InsufficientFunds_di" bpmnElement="End_Rejected_InsufficientFunds">
+        <dc:Bounds x="342" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="306" y="286" width="87" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Reserve_Depot_Stock_di" bpmnElement="Reserve_Depot_Stock">
+        <dc:Bounds x="420" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Release_Stock_di" bpmnElement="Release_Stock">
+        <dc:Bounds x="390" y="220" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Throw_CompensateStockUnavailable_di" bpmnElement="Throw_CompensateStockUnavailable">
+        <dc:Bounds x="542" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="516" y="278" width="89" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Rejected_OutOfStock_di" bpmnElement="End_Rejected_OutOfStock">
+        <dc:Bounds x="642" y="242" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="620" y="286" width="80" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Assign_Haulage_Waybill_di" bpmnElement="Assign_Haulage_Waybill">
+        <dc:Bounds x="600" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_WaitGateOut_di" bpmnElement="Gateway_WaitGateOut">
+        <dc:Bounds x="755" y="95" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Wait_GateOut_di" bpmnElement="Wait_GateOut">
+        <dc:Bounds x="862" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Timer_GateOut_di" bpmnElement="Timer_GateOut">
+        <dc:Bounds x="862" y="222" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Throw_CompensateTimeout_di" bpmnElement="Throw_CompensateTimeout">
+        <dc:Bounds x="952" y="222" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_TimedOut_di" bpmnElement="End_TimedOut">
+        <dc:Bounds x="1042" y="222" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Capture_Funds_di" bpmnElement="Capture_Funds">
+        <dc:Bounds x="960" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Dispatched_di" bpmnElement="End_Dispatched">
+        <dc:Bounds x="1122" y="102" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1107" y="145" width="66" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_Stock_Unavailable_di" bpmnElement="Error_Stock_Unavailable">
+        <dc:Bounds x="482" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="456" y="185" width="89" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Compensate_Stock_di" bpmnElement="Compensate_Stock">
+        <dc:Bounds x="432" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="419" y="185" width="63" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_Hold_InsufficientFunds_di" bpmnElement="Error_Hold_InsufficientFunds">
+        <dc:Bounds x="302" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="277" y="185" width="86" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Compensate_Hold_di" bpmnElement="Compensate_Hold">
+        <dc:Bounds x="252" y="142" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="226" y="185" width="89" height="14" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_Start_Hold_di" bpmnElement="Flow_Start_Hold">
+        <di:waypoint x="188" y="120" />
+        <di:waypoint x="240" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Hold_Reserve_di" bpmnElement="Flow_Hold_Reserve">
+        <di:waypoint x="340" y="120" />
+        <di:waypoint x="420" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Reserve_Dispatch_di" bpmnElement="Flow_Reserve_Dispatch">
+        <di:waypoint x="520" y="120" />
+        <di:waypoint x="600" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Dispatch_Gateway_di" bpmnElement="Flow_Dispatch_Gateway">
+        <di:waypoint x="700" y="120" />
+        <di:waypoint x="755" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Gateway_Message_di" bpmnElement="Flow_Gateway_Message">
+        <di:waypoint x="805" y="120" />
+        <di:waypoint x="862" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Gateway_Timer_di" bpmnElement="Flow_Gateway_Timer">
+        <di:waypoint x="780" y="145" />
+        <di:waypoint x="780" y="240" />
+        <di:waypoint x="862" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Wait_Capture_di" bpmnElement="Flow_Wait_Capture">
+        <di:waypoint x="898" y="120" />
+        <di:waypoint x="960" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Capture_End_di" bpmnElement="Flow_Capture_End">
+        <di:waypoint x="1060" y="120" />
+        <di:waypoint x="1122" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Hold_Rejected_di" bpmnElement="Flow_Hold_Rejected">
+        <di:waypoint x="320" y="178" />
+        <di:waypoint x="320" y="260" />
+        <di:waypoint x="342" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Stock_Compensate_di" bpmnElement="Flow_Stock_Compensate">
+        <di:waypoint x="500" y="178" />
+        <di:waypoint x="500" y="260" />
+        <di:waypoint x="542" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_CompStock_Rejected_di" bpmnElement="Flow_CompStock_Rejected">
+        <di:waypoint x="578" y="260" />
+        <di:waypoint x="642" y="260" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_Timer_CompensateAll_di" bpmnElement="Flow_Timer_CompensateAll">
+        <di:waypoint x="898" y="240" />
+        <di:waypoint x="952" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_CompTimeout_End_di" bpmnElement="Flow_CompTimeout_End">
+        <di:waypoint x="988" y="240" />
+        <di:waypoint x="1042" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Assoc_Hold_Compensation_di" bpmnElement="Assoc_Hold_Compensation">
+        <di:waypoint x="270" y="178" />
+        <di:waypoint x="270" y="220" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Assoc_Stock_Compensation_di" bpmnElement="Assoc_Stock_Compensation">
+        <di:waypoint x="450" y="178" />
+        <di:waypoint x="450" y="220" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
